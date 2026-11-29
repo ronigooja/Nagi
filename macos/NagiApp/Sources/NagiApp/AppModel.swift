@@ -1102,13 +1102,11 @@ enum EngineState { case starting, running, stopped, unavailable }
             while !Task.isCancelled && state == .running && generation == trafficGeneration {
                 do {
                     let stream = try cli.trafficStream { [weak self] value in
-                        Task { @MainActor in
-                            guard let self, self.state == .running, generation == self.trafficGeneration else { return }
-                            self.uploadBPS = value["upload_bps"]?.int64
-                            self.downloadBPS = value["download_bps"]?.int64
-                            self.lastSample = Date(); self.onTrafficChange?()
-                            if self.errorOrigin == .traffic { self.errorMessage = nil }
-                        }
+                        guard let self, self.state == .running, generation == self.trafficGeneration else { return }
+                        self.uploadBPS = value["upload_bps"]?.int64
+                        self.downloadBPS = value["download_bps"]?.int64
+                        self.lastSample = Date(); self.onTrafficChange?()
+                        if self.errorOrigin == .traffic { self.errorMessage = nil }
                     }
                     if generation != trafficGeneration { stream.stop(); break }
                     trafficStream = stream

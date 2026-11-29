@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import Darwin
 @testable import NagiApp
 
 final class CLIClientTests: XCTestCase {
@@ -207,6 +208,59 @@ final class CLIClientTests: XCTestCase {
             try await stream.wait()
             await fulfillment(of: [received], timeout: 2)
         }
+    }
+
+    @MainActor func testTrafficDeliveryKeepsOnlyTheLatestPendingSample() async {
+        var delivered: [Int64] = []
+        let received = expectation(description: "coalesced delivery")
+        let latest = LatestTrafficSample { value in
+            if let sample = value.int64 { delivered.append(sample) }
+            if delivered.count == 1 { received.fulfill() }
+        }
+        // No suspension: the main queue cannot process any of the offers yet.
+        for i in 1...1_000 { latest.offer(.numberValue(Double(i))) }
+        await fulfillment(of: [received], timeout: 2)
+        XCTAssertEqual(delivered, [1_000])
+    }
+
+    func testTrafficStreamDoesNotRetainReadBuffersWhileChildIsAlive() async throws {
+        let script = try fixture(#"""
+        /usr/bin/awk 'BEGIN {
+            printf "{\"ok\":true,\"data\":{\"sample\":0}}\n"; fflush()
+            for (i = 0; i < 8000; i++) {
+                printf "{\"ok\":true,\"data\":{\"padding\":\"%12000s\"}}\n", ""
+            }
+            printf "{\"ok\":true,\"data\":{\"sample\":1}}\n"; fflush()
+        }'
+        exec /bin/sleep 60
+        """#)
+        let baseline = try physicalFootprint()
+        let finished = expectation(description: "live traffic stream consumed about 92 MiB of NDJSON")
+        let stream = try TrafficStream(executable: script) { value in
+            if value["sample"]?.int64 == 1 { finished.fulfill() }
+        }
+        do {
+            defer { stream.stop() }
+            await fulfillment(of: [finished], timeout: 45)
+            // Measure before closing the child: an autorelease pool tied to the
+            // dispatch worker could otherwise drain and hide the accumulation.
+            let after = try physicalFootprint()
+            XCTAssertLessThan(after, baseline + 48 * 1_048_576, "Live traffic stream retained read buffers")
+        }
+        do { try await stream.wait(); XCTFail("Expected cancellation") }
+        catch is CancellationError { }
+    }
+
+    private func physicalFootprint() throws -> UInt64 {
+        var info = task_vm_info_data_t()
+        let capacity = MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return try XCTUnwrap(result == KERN_SUCCESS ? info.phys_footprint : nil)
     }
 
     func testTrafficStreamImmediateFailureDrainsStderrEnvelope() async throws {

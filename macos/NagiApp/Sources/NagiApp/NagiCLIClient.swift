@@ -139,7 +139,7 @@ struct NagiCLIClient {
         } onCancel: { holder.stop() }
     }
 
-    func trafficStream(_ sample: @escaping (JSONValue) -> Void) throws -> TrafficStream {
+    func trafficStream(_ sample: @escaping @MainActor (JSONValue) -> Void) throws -> TrafficStream {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw CLIError.missingCLI(executable.path)
         }
@@ -243,7 +243,7 @@ final class SubscriptionWatch: @unchecked Sendable {
     private func readLines(_ handle: FileHandle, isError: Bool) {
         var pending = Data()
         while true {
-            let chunk = handle.availableData
+            let chunk = autoreleasepool { handle.availableData }
             if chunk.isEmpty { break }
             pending.append(chunk)
             while let newline = pending.firstIndex(of: 10) {
@@ -254,11 +254,11 @@ final class SubscriptionWatch: @unchecked Sendable {
                 let line = Data(pending.prefix(upTo: newline))
                 pending.removeSubrange(...newline)
                 guard !line.isEmpty else { continue }
-                parse(line, isError: isError)
+                autoreleasepool { parse(line, isError: isError) }
             }
             if pending.count > 65_536 { lock.lock(); outputError = CLIError.invalidJSON(L10n.text("app.ui.scheduler_line_exceeded_64_kib")); lock.unlock(); terminateAfterFailure(); return }
         }
-        if !pending.isEmpty { parse(pending, isError: isError) }
+        if !pending.isEmpty { autoreleasepool { parse(pending, isError: isError) } }
     }
     private func parse(_ data: Data, isError: Bool) {
         guard let envelope = try? JSONDecoder().decode(CLIEnvelope<JSONValue>.self, from: data) else { return }
@@ -419,6 +419,31 @@ private final class BoundedOutput {
     func snapshot() -> (Data, Data, Bool) { lock.lock(); defer { lock.unlock() }; return (stdout, stderr, overflow) }
 }
 
+/// At most one undelivered rate sample and one queued main-actor callback.
+final class LatestTrafficSample: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: JSONValue?
+    private let receive: @MainActor (JSONValue) -> Void
+
+    init(_ receive: @escaping @MainActor (JSONValue) -> Void) { self.receive = receive }
+
+    func offer(_ value: JSONValue) {
+        lock.lock()
+        let needsDelivery = pending == nil
+        pending = value
+        lock.unlock()
+        if needsDelivery { DispatchQueue.main.async { self.deliver() } }
+    }
+
+    @MainActor private func deliver() {
+        lock.lock()
+        let value = pending
+        pending = nil
+        lock.unlock()
+        if let value { receive(value) }
+    }
+}
+
 // Worker queues share this stream; the lock guards failure/stopped, and semaphores coordinate completion.
 final class TrafficStream: @unchecked Sendable {
     private let process = Process()
@@ -429,7 +454,7 @@ final class TrafficStream: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
     private var failure: Error?
-    init(executable: URL, sample: @escaping (JSONValue) -> Void) throws {
+    init(executable: URL, sample: @escaping @MainActor (JSONValue) -> Void) throws {
         process.executableURL = executable
         process.arguments = ["--json", "traffic", "watch"]
         let stdout = Pipe(), stderr = Pipe()
@@ -444,30 +469,35 @@ final class TrafficStream: @unchecked Sendable {
             output.setStderr(Self.readStderr(stderr.fileHandleForReading))
             stderrDone.signal()
         }
+        let latest = LatestTrafficSample(sample)
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             var pending = Data()
-            var invalid = false
-            while true {
+            // Drain Foundation temporaries per chunk, not when the stream ends.
+            while autoreleasepool(invoking: {
                 let chunk = stdout.fileHandleForReading.availableData
-                if chunk.isEmpty { break }
+                if chunk.isEmpty { return false }
                 pending.append(chunk)
                 while let newline = pending.firstIndex(of: 10) {
+                    if newline > 65_536 {
+                        setFailure(CLIError.invalidJSON(L10n.text("app.ui.traffic_sample_exceeded_64_kib")))
+                        stop(); return false
+                    }
                     let line = pending.prefix(upTo: newline)
                     pending.removeSubrange(...newline)
                     guard !line.isEmpty else { continue }
                     guard let envelope = try? JSONDecoder().decode(CLIEnvelope<JSONValue>.self, from: line),
                           envelope.ok, let data = envelope.data else {
                         setFailure(CLIError.invalidJSON(L10n.text("app.ui.traffic_stream_returned_an_invalid_sample")))
-                        invalid = true; stop(); break
+                        stop(); return false
                     }
-                    DispatchQueue.main.async { sample(data) }
+                    latest.offer(data)
                 }
-                if invalid { break }
                 if pending.count > 65_536 {
                     setFailure(CLIError.invalidJSON(L10n.text("app.ui.traffic_sample_exceeded_64_kib")))
-                    stop(); break
+                    stop(); return false
                 }
-            }
+                return true
+            }) {}
             exited.wait()
             stderrDone.wait()
             done.signal()
@@ -475,7 +505,7 @@ final class TrafficStream: @unchecked Sendable {
     }
     private static func readStderr(_ handle: FileHandle) -> (Data, Bool) {
         var data = Data(), overflow = false
-        while let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty {
+        while let chunk = autoreleasepool(invoking: { try? handle.read(upToCount: 4096) }), !chunk.isEmpty {
             if data.count + chunk.count <= 65_536 { data.append(chunk) } else { overflow = true }
         }
         return (data, overflow)
@@ -542,7 +572,7 @@ final class ConnectionsStream: @unchecked Sendable {
             var searched = 0
             let delimiter = Data([10])
             while true {
-                let chunk = stdout.fileHandleForReading.availableData
+                let chunk = autoreleasepool { stdout.fileHandleForReading.availableData }
                 if chunk.isEmpty { break }
                 pending.append(chunk)
                 while let newline = pending.range(of: delimiter, in: searched..<pending.endIndex)?.lowerBound {
@@ -553,7 +583,7 @@ final class ConnectionsStream: @unchecked Sendable {
                     pending.removeSubrange(...newline)
                     searched = 0
                     guard !line.isEmpty else { continue }
-                    guard let envelope = try? JSONDecoder().decode(CLIEnvelope<ConnectionWatchEnvelope>.self, from: line),
+                    guard let envelope = autoreleasepool(invoking: { try? JSONDecoder().decode(CLIEnvelope<ConnectionWatchEnvelope>.self, from: line) }),
                           envelope.ok, let data = envelope.data else {
                         setFailure(CLIError.invalidJSON(L10n.text("app.connections.invalid_sample")))
                         invalid = true; stop(); break
@@ -577,7 +607,7 @@ final class ConnectionsStream: @unchecked Sendable {
     }
     private static func readStderr(_ handle: FileHandle) -> (Data, Bool) {
         var data = Data(), overflow = false
-        while let chunk = try? handle.read(upToCount: 4096), !chunk.isEmpty {
+        while let chunk = autoreleasepool(invoking: { try? handle.read(upToCount: 4096) }), !chunk.isEmpty {
             if data.count + chunk.count <= NagiCLIClient.baseOutputLimit { data.append(chunk) } else { overflow = true }
         }
         return (data, overflow)
